@@ -52,6 +52,7 @@
    =========================================================== */
 const WEBHOOK = "https://anchordevelopment.app.n8n.cloud/webhook/atlas";
 const DLQ     = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-dlq";
+const TTS_URL = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-tts";  // ElevenLabs voice
 const CANNED_FAIL = "Atlas is down right now. I've saved what you said — it won't be lost.";
 const TIMEOUT_MS = 30000;
 
@@ -237,14 +238,20 @@ const sessionId='orb-'+Math.random().toString(36).slice(2,10);
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
 let recog=null, listening=false, busy=false, analyser=null, micStream=null;
 let ac=null, audioUnlocked=false, lastReply='', pendingReplay=false;
+let player=null, lastAudioUrl=null;
+const SILENT_WAV="data:audio/wav;base64,UklGRjIAAABXQVZFZm10IBIAAAABAAEAQB8AAEAfAAABAAgAAABmYWN0BAAAAAAAAABkYXRhAAAAAA==";
 
-// Must be called from inside a user gesture (tap/keypress). Unlocks audio on
-// iOS/Android so a later speak() (after the async webhook) is actually audible.
+function initPlayer(){ if(player) return player; player=new Audio(); player.setAttribute('playsinline',''); player.preload='auto'; return player; }
+
+// Must run inside a user gesture (tap/keypress). Unlocks both the <audio>
+// element (for ElevenLabs MP3) and speechSynthesis (fallback) so a later
+// play() after the async webhook is actually audible on iOS/Android.
 function unlockAudio(){
   try{ ac = ac || new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); }catch(_){}
-  if(audioUnlocked || !('speechSynthesis' in window)) return;
-  audioUnlocked=true;
-  try{ const u=new SpeechSynthesisUtterance(' '); u.volume=0; speechSynthesis.speak(u); }catch(_){}
+  initPlayer();
+  try{ player.muted=true; player.src=SILENT_WAV;
+       const p=player.play(); if(p&&p.then) p.then(()=>{ player.pause(); player.currentTime=0; player.muted=false; }).catch(()=>{ player.muted=false; }); }catch(_){ player.muted=false; }
+  if(!audioUnlocked && 'speechSynthesis' in window){ audioUnlocked=true; try{ const u=new SpeechSynthesisUtterance(' '); u.volume=0; speechSynthesis.speak(u); }catch(_){} }
 }
 
 function setStatus(txt,cls){ statusEl.innerHTML='<span class="dot"></span>'+txt; statusEl.className='status'+(cls?(' '+cls):''); orb.setState(orbState()); }
@@ -303,13 +310,45 @@ function pickVoice(){ const vs=speechSynthesis.getVoices(); const pref=['Samanth
   voice=pref.map(n=>vs.find(v=>v.name.includes(n))).find(Boolean)||vs.find(v=>/en[-_]US/i.test(v.lang))||vs[0]||null; }
 if('speechSynthesis' in window){ pickVoice(); speechSynthesis.onvoiceschanged=pickVoice; }
 
-function speak(text,status){
+// Primary voice: ElevenLabs MP3 via /atlas-tts. Falls back to browser speech.
+async function speak(text,status){
   lastReply=text; pendingReplay=false;
   atlasEl.textContent=text; requestAnimationFrame(()=>atlasEl.classList.add('show'));
-  busy=true; setStatus('Speaking…');
+  busy=true; setStatus('Speaking…'); orb.setState('speak');
+  const beat=setInterval(()=>orb.beat(),140);
+  const done=()=>{ clearInterval(beat); idle(); };
+
+  let blob=null;
+  try{
+    const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),20000);
+    const r=await fetch(TTS_URL,{method:'POST',headers:{'content-type':'application/json'},signal:ctl.signal,
+      body:JSON.stringify({text})});
+    clearTimeout(to);
+    if(r.ok){ const b=await r.blob(); if(b && b.size>300) blob=b; }
+  }catch(_){}
+
+  if(blob){
+    initPlayer();
+    try{ if(lastAudioUrl) URL.revokeObjectURL(lastAudioUrl); }catch(_){}
+    lastAudioUrl=URL.createObjectURL(blob);
+    player.src=lastAudioUrl; player.muted=false;
+    player.onended=done;
+    player.onerror=()=>{ clearInterval(beat); browserSpeak(text); };
+    try{ await player.play(); return; }             // 🔊 ElevenLabs voice
+    catch(e){                                        // phone blocked autoplay → tap to hear
+      clearInterval(beat); busy=false; pendingReplay=true; orb.setState('speak');
+      setStatus('🔊 Tap the orb to hear the reply'); return;
+    }
+  }
+  clearInterval(beat);
+  browserSpeak(text);                                // fallback: built-in speech
+}
+
+// browser speechSynthesis fallback (chunked; iOS truncates long text)
+function browserSpeak(text){
+  busy=true; setStatus('Speaking…'); orb.setState('speak');
   if(!('speechSynthesis' in window)){ setTimeout(idle,1600); return; }
   try{ speechSynthesis.cancel(); }catch(_){}
-  // chunk by sentence — iOS silently truncates long utterances
   const chunks=(text.match(/[^.!?]+[.!?]*/g)||[text]).map(s=>s.trim()).filter(Boolean);
   let i=0, started=false; const beat=setInterval(()=>orb.beat(),140);
   const done=()=>{ clearInterval(beat); idle(); };
@@ -321,13 +360,19 @@ function speak(text,status){
     try{ speechSynthesis.speak(u); }catch(_){ done(); return; }
     setTimeout(()=>{ try{ if(speechSynthesis.paused) speechSynthesis.resume(); }catch(_){} }, 300);
   })();
-  // if the phone blocked audio (no onstart), offer a one-tap replay
-  setTimeout(()=>{
-    if(!started && busy){ clearInterval(beat); busy=false; pendingReplay=true;
-      setStatus('🔊 Tap the orb to hear the reply'); orb.setState('speak'); }
-  }, 1600);
+  setTimeout(()=>{ if(!started && busy){ clearInterval(beat); busy=false; pendingReplay=true;
+    setStatus('🔊 Tap the orb to hear the reply'); orb.setState('speak'); } }, 1600);
 }
-function replay(){ pendingReplay=false; unlockAudio(); speak(lastReply); }
+
+// replay the last reply from a fresh gesture (no re-charge if audio cached)
+function replay(){
+  pendingReplay=false;
+  if(lastAudioUrl && player){ busy=true; setStatus('Speaking…'); orb.setState('speak');
+    player.muted=false; player.currentTime=0;
+    player.onended=idle; player.onerror=()=>browserSpeak(lastReply);
+    player.play().catch(()=>browserSpeak(lastReply)); return; }
+  browserSpeak(lastReply);
+}
 function idle(){ busy=false; listening=false; orb.level=0; setStatus('Tap the orb to speak'); }
 
 stage.addEventListener('click',()=>{ unlockAudio(); if(pendingReplay){ replay(); return; } if(busy)return; listening?stopListening():startListening(); });
