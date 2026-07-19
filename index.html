@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Alice · Atlas Brain</title>
+<style>
+  :root{ --bg:#05060a; }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:radial-gradient(1200px 800px at 50% 16%, #0c1020 0%, var(--bg) 60%), var(--bg);
+    color:#e5e7eb; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100dvh; overflow:hidden; -webkit-user-select:none; user-select:none; gap:20px; padding:20px;
+  }
+  .brand{position:fixed; top:22px; left:0; right:0; text-align:center; font-size:12px;
+    letter-spacing:.35em; text-transform:uppercase; color:#5b6172}
+  .brand b{color:#9aa2b1; font-weight:600}
+  .stage{position:relative; width:min(460px,86vw); height:min(460px,86vw); cursor:pointer;
+    touch-action:manipulation; display:grid; place-items:center}
+  canvas{width:100%; height:100%; display:block}
+  .status{font-size:15px; letter-spacing:.06em; color:#aab2c3; min-height:22px; text-align:center}
+  .status .dot{display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:8px;
+    vertical-align:middle; transition:background .3s, box-shadow .3s}
+  .caption{max-width:640px; text-align:center; min-height:78px}
+  .caption .you{color:#7b8296; font-size:14px; margin-bottom:8px; min-height:20px}
+  .caption .atlas{color:#eef1f6; font-size:19px; line-height:1.45; text-wrap:balance;
+    opacity:0; transition:opacity .35s ease}
+  .caption .atlas.show{opacity:1}
+  .hint{position:fixed; bottom:24px; left:0; right:0; text-align:center; color:#4b5162; font-size:12.5px}
+  kbd{background:#161a26; border:1px solid #262c3a; border-radius:6px; padding:1px 7px; font:inherit; font-size:12px; color:#9aa2b1}
+  .err{color:#fb7185}
+</style>
+</head>
+<body>
+  <div class="brand"><b>ALICE</b> &nbsp;·&nbsp; ATLAS BRAIN</div>
+  <div class="stage" id="stage" aria-label="Tap to speak to Atlas">
+    <canvas id="orb"></canvas>
+  </div>
+  <div class="status" id="status"><span class="dot"></span>Tap the orb to speak</div>
+  <div class="caption">
+    <div class="you" id="you"></div>
+    <div class="atlas" id="atlas"></div>
+  </div>
+  <div class="hint">Click the orb or press <kbd>Space</kbd> to talk · <kbd>Esc</kbd> to stop</div>
+
+<script>
+/* ===========================================================
+   Alice — animated voice orb for Atlas Brain (transport only).
+   Contract + fallback per alice/FALLBACK-SPEC.md.
+   =========================================================== */
+const WEBHOOK = "https://anchordevelopment.app.n8n.cloud/webhook/atlas";
+const DLQ     = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-dlq";
+const CANNED_FAIL = "Atlas is down right now. I've saved what you said — it won't be lost.";
+const TIMEOUT_MS = 30000;
+
+/* ---------------- ORB RENDERER ---------------- */
+// Amethyst-forward purple marble. cur[0]=core hue, cur[1]=deep edge.
+const PALETTE = {
+  idle:  [[153,102,204],[64,26,110]],    // AMETHYST → deep violet
+  listen:[[186,130,234],[108,44,178]],   // brighter orchid amethyst
+  think: [[198,110,224],[96,20,150]],    // magenta-leaning violet
+  speak: [[150,124,240],[72,48,168]],    // periwinkle violet
+  error: [[251,113,133],[190,40,70]],    // red (kept for clear alarm)
+};
+// marble veins (fixed purple family) drifting inside the blob
+const VEIN = {
+  dark:  [34,12,66],     // deep shadow vein  (multiply)
+  mid:   [153,102,204],  // amethyst body vein (source-over) — the 63%
+  light: [224,194,255],  // lavender highlight (screen)
+  accent:[178,64,255],   // electric violet    (screen)
+};
+const DOTCOL = { idle:'#9966cc', listen:'#ba82ea', think:'#c66ee0', speak:'#9682f0', error:'#fb7185' };
+
+const orb = (()=>{
+  const cv = document.getElementById('orb');
+  const ctx = cv.getContext('2d');
+  let W=0,H=0,DPR=1, cx=0, cy=0, R=0;
+  let state='idle', target=PALETTE.idle.map(c=>c.slice()), cur=PALETTE.idle.map(c=>c.slice());
+  let level=0, levelSmooth=0, pulse=0, energy=0;      // energy = per-state motion drive
+  let t=0, spin=0, tumble=0, flipBurst=0, nextFlip=4;
+  const N=72;                                          // blob resolution
+  // orbiting sparks
+  const sparks=Array.from({length:26},(_,i)=>({a:Math.random()*7,r:0.7+Math.random()*0.9,s:0.2+Math.random()*0.9,z:Math.random()}));
+
+  function resize(){
+    DPR=Math.min(2,window.devicePixelRatio||1);
+    const r=cv.getBoundingClientRect();
+    W=Math.max(1,r.width|0); H=Math.max(1,r.height|0);
+    cv.width=W*DPR; cv.height=H*DPR; ctx.setTransform(DPR,0,0,DPR,0,0);
+    cx=W/2; cy=H/2; R=Math.min(W,H)*0.30;
+  }
+  window.addEventListener('resize',resize);
+
+  function lerp(a,b,f){return a+(b-a)*f;}
+  function rgba(c,a){return `rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;}
+  function mix(a,b,f){return [lerp(a[0],b[0],f),lerp(a[1],b[1],f),lerp(a[2],b[2],f)];}
+
+  function setState(s){ state=s; target=PALETTE[s].map(c=>c.slice()); const d=document.querySelector('.status .dot'); if(d){d.style.background=DOTCOL[s]; d.style.boxShadow='0 0 10px '+DOTCOL[s];} }
+
+  // organic morph radius at angle th
+  function morph(th, amp){
+    return 1
+      + Math.sin(th*3 + t*1.15)*0.11*amp
+      + Math.sin(th*5 - t*1.70)*0.07*amp
+      + Math.sin(th*2 + t*0.70)*0.09*amp
+      + Math.sin(th*7 + t*2.30)*0.04*amp;
+  }
+
+  function frame(dt){
+    t+=dt;
+    // ease colors + level + energy toward targets
+    cur=[mix(cur[0],target[0],0.06),mix(cur[1],target[1],0.06)];
+    levelSmooth += (level-levelSmooth)*0.2;
+    const targetEnergy = state==='listen'?0.9 : state==='think'?1.0 : state==='speak'?0.8 : state==='error'?1.0 : 0.35;
+    energy += (targetEnergy-energy)*0.05;
+    const amp = 0.55 + energy*0.9 + levelSmooth*1.3 + pulse*0.5;
+
+    // rotation + tumble
+    const spinSpeed = state==='think'?1.9 : state==='error'?2.4 : 0.35+energy*0.5;
+    spin += dt*spinSpeed;
+    let tumbleSpeed = 0.6 + energy*0.7;
+    // occasional dramatic flip burst
+    nextFlip -= dt;
+    if(nextFlip<=0){ flipBurst=1; nextFlip = 3.5 + Math.random()*4; }
+    flipBurst = Math.max(0, flipBurst - dt*0.6);
+    tumbleSpeed += flipBurst*6;
+    tumble += dt*tumbleSpeed;
+    const _c=Math.cos(tumble); const flipY = Math.sign(_c||1)*Math.max(0.2, Math.abs(_c)); // tumble, never fully collapse
+    const skew = Math.sin(tumble*0.7)*0.12*(0.5+energy);
+
+    ctx.clearRect(0,0,W,H);
+    ctx.globalCompositeOperation='lighter';
+
+    // ---- outer bloom ----
+    const bloom = R*(2.4+amp*0.5);
+    const g0=ctx.createRadialGradient(cx,cy,R*0.2,cx,cy,bloom);
+    g0.addColorStop(0, rgba(cur[0], 0.22+pulse*0.15));
+    g0.addColorStop(0.4, rgba(cur[1], 0.10));
+    g0.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle=g0; ctx.beginPath(); ctx.arc(cx,cy,bloom,0,7); ctx.fill();
+
+    // ---- orbiting sparks (behind) ----
+    for(const p of sparks){ if(p.z>0.5) drawSpark(p, amp, 0.5); }
+
+    // ---- the blob ----
+    ctx.save();
+    ctx.translate(cx,cy);
+    ctx.rotate(spin*0.25);
+    ctx.transform(1, skew, 0, flipY, 0, 0);         // z-spin + tumble(flip) + skew
+
+    // build morphing path
+    ctx.beginPath();
+    for(let i=0;i<=N;i++){
+      const th=i/N*Math.PI*2;
+      const rr=R*morph(th,amp)* (0.9+0.1*Math.abs(flipY));
+      const x=Math.cos(th)*rr, y=Math.sin(th)*rr;
+      i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+    }
+    ctx.closePath();
+
+    // outer colored glow (drawn before clipping so it reads outside the blob)
+    ctx.save();
+    ctx.globalCompositeOperation='source-over';
+    ctx.shadowColor=rgba(cur[0],0.75); ctx.shadowBlur=34+amp*22;
+    ctx.fillStyle=rgba(cur[1],1); ctx.fill();
+    ctx.restore();
+
+    // marbled interior — clip to blob, layer drifting purple hues
+    const box=[-R*1.7,-R*1.7,R*3.4,R*3.4];
+    const hx=Math.cos(-spin*0.6)*R*0.40, hy=Math.sin(-spin*0.6)*R*0.40;
+    ctx.save();
+    ctx.clip();
+    ctx.globalCompositeOperation='source-over';
+    const g=ctx.createRadialGradient(hx,hy,R*0.05, 0,0,R*1.35);
+    g.addColorStop(0, rgba(mix(cur[0],[255,255,255],0.32),1));
+    g.addColorStop(0.5, rgba(cur[0],1));
+    g.addColorStop(1, rgba(cur[1],1));
+    ctx.fillStyle=g; ctx.fillRect(box[0],box[1],box[2],box[3]);
+
+    // veins: [blend, color, driftX, driftY, radius, alpha]
+    const V=[
+      ['multiply', VEIN.dark,  Math.cos(t*0.45)*0.55,    Math.sin(t*0.55)*0.50,   1.00, 0.60],
+      ['source-over', VEIN.mid,Math.cos(t*0.35+2)*0.50,  Math.sin(t*0.50+1)*0.55, 0.95, 0.38],
+      ['screen',   VEIN.light, Math.cos(t*0.70+4)*0.45,  Math.sin(t*0.80+2)*0.50, 0.70, 0.45],
+      ['screen',   VEIN.accent,Math.cos(t*0.90+1)*0.55,  Math.sin(t*0.60+3)*0.50, 0.60, 0.30],
+    ];
+    for(const [op,c,bx,by,rr,a] of V){
+      ctx.globalCompositeOperation=op;
+      const vx=bx*R, vy=by*R, vg=ctx.createRadialGradient(vx,vy,0, vx,vy,R*rr);
+      vg.addColorStop(0, rgba(c,a)); vg.addColorStop(1, rgba(c,0));
+      ctx.fillStyle=vg; ctx.fillRect(box[0],box[1],box[2],box[3]);
+    }
+
+    // glossy specular sheen
+    ctx.globalCompositeOperation='screen';
+    const g2=ctx.createRadialGradient(hx,hy,0, hx,hy,R*0.70);
+    g2.addColorStop(0,'rgba(255,255,255,0.30)');
+    g2.addColorStop(0.5,'rgba(255,255,255,0.03)');
+    g2.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle=g2; ctx.fillRect(box[0],box[1],box[2],box[3]);
+    ctx.restore();   // close clip layer
+    ctx.restore();   // close blob transform (translate/rotate/tumble)
+
+    // ---- front sparks ----
+    ctx.globalCompositeOperation='lighter';
+    for(const p of sparks){ if(p.z<=0.5) drawSpark(p, amp, 1.0); }
+
+    ctx.globalCompositeOperation='source-over';
+  }
+
+  function drawSpark(p, amp, fade){
+    p.a += 0.004 + p.s*0.006*(0.4+amp);
+    const rad=R*(1.15+p.r*0.9+amp*0.15);
+    const x=cx+Math.cos(p.a)*rad, y=cy+Math.sin(p.a)*rad*0.9;
+    const s=(0.8+p.s*1.8)*(0.6+amp*0.5);
+    ctx.fillStyle=rgba(mix(cur[0],cur[1],p.z), 0.5*fade);
+    ctx.beginPath(); ctx.arc(x,y,s,0,7); ctx.fill();
+  }
+
+  let last=performance.now();
+  function loop(now){ const dt=Math.min(0.05,(now-last)/1000); last=now; pulse*=0.9; try{ frame(dt); }catch(e){} requestAnimationFrame(loop); }
+  resize(); requestAnimationFrame(loop);
+  return {
+    setState,
+    set level(v){ level=v; },
+    beat(){ pulse=1; },
+    step(n){ for(let i=0;i<(n||1);i++) frame(0.016); },   // manual render pump (no-op in normal use)
+  };
+})();
+
+/* ---------------- APP LOGIC ---------------- */
+const stage=document.getElementById('stage'), statusEl=document.getElementById('status');
+const youEl=document.getElementById('you'), atlasEl=document.getElementById('atlas');
+const sessionId='orb-'+Math.random().toString(36).slice(2,10);
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let recog=null, listening=false, busy=false, analyser=null, micStream=null;
+
+function setStatus(txt,cls){ statusEl.innerHTML='<span class="dot"></span>'+txt; statusEl.className='status'+(cls?(' '+cls):''); orb.setState(orbState()); }
+function orbState(){ return busy? (statusEl.textContent.startsWith('Speaking')?'speak':'think') : listening?'listen':'idle'; }
+
+async function startMeter(){
+  try{
+    micStream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const ac=new (window.AudioContext||window.webkitAudioContext)();
+    const src=ac.createMediaStreamSource(micStream); analyser=ac.createAnalyser(); analyser.fftSize=512; src.connect(analyser);
+    const buf=new Uint8Array(analyser.frequencyBinCount);
+    (function tick(){ analyser.getByteTimeDomainData(buf); let s=0; for(let i=0;i<buf.length;i++){const v=(buf[i]-128)/128;s+=v*v;} orb.level=Math.min(1,Math.sqrt(s/buf.length)*3.2); requestAnimationFrame(tick); })();
+  }catch(e){}
+}
+
+function ensureRecog(){
+  if(recog||!SR) return recog;
+  recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=false; recog.maxAlternatives=1;
+  recog.onresult=e=>{ let interim='',fin=''; for(const r of e.results){ r.isFinal?fin+=r[0].transcript:interim+=r[0].transcript;} youEl.textContent=fin||interim; if(fin.trim()){ stopListening(); send(fin.trim()); } };
+  recog.onerror=e=>{ if(e.error==='no-speech') setStatus('Didn’t catch that — tap to try again'); listening=false; if(!busy){orb.level=0; setStatus('Tap the orb to speak');} };
+  recog.onend=()=>{ if(listening){ listening=false; if(!busy){ orb.level=0; setStatus('Tap the orb to speak'); } } };
+  return recog;
+}
+async function startListening(){
+  if(busy||listening) return;
+  if(!SR){ setStatus('Open in Chrome for voice','err'); return; }
+  try{window.speechSynthesis.cancel();}catch(_){}
+  atlasEl.classList.remove('show'); youEl.textContent=''; atlasEl.textContent='';
+  ensureRecog(); listening=true; setStatus('Listening…'); if(!analyser) startMeter();
+  try{recog.start();}catch(_){}
+}
+function stopListening(){ listening=false; orb.level=0; try{recog&&recog.stop();}catch(_){} }
+
+function postAtlas(transcript){
+  const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),TIMEOUT_MS);
+  return fetch(WEBHOOK,{method:'POST',headers:{'content-type':'application/json'},signal:ctl.signal,
+    body:JSON.stringify({transcript,mode:'voice',session_id:sessionId,source:'alice',external_content:[]})})
+    .then(async r=>{clearTimeout(to); if(!r.ok) throw new Error('http '+r.status); return r.json();})
+    .catch(e=>{clearTimeout(to); throw e;});
+}
+async function send(transcript){
+  busy=true; setStatus('Thinking…'); let data=null;
+  try{ data=await postAtlas(transcript); }
+  catch(e1){ await new Promise(r=>setTimeout(r,2000)); try{ data=await postAtlas(transcript);}catch(e2){ return deadLetter(transcript,e2);} }
+  speak(data.reply||CANNED_FAIL, data.status);
+}
+async function deadLetter(transcript,err){
+  setStatus('Atlas is down — saved your words','err'); orb.setState('error'); orb.beat();
+  try{ await fetch(DLQ,{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({transcript,session_id:sessionId,source:'alice',interaction_id:null,reason:(''+err).includes('abort')?'timeout':'non_200'})}); }catch(_){}
+  speak(CANNED_FAIL,'fallback');
+}
+
+let voice=null;
+function pickVoice(){ const vs=speechSynthesis.getVoices(); const pref=['Samantha','Google US English','Microsoft Aria','Microsoft Jenny','Karen','Moira','Ava'];
+  voice=pref.map(n=>vs.find(v=>v.name.includes(n))).find(Boolean)||vs.find(v=>/en[-_]US/i.test(v.lang))||vs[0]||null; }
+if('speechSynthesis' in window){ pickVoice(); speechSynthesis.onvoiceschanged=pickVoice; }
+
+function speak(text,status){
+  atlasEl.textContent=text; requestAnimationFrame(()=>atlasEl.classList.add('show'));
+  busy=true; setStatus('Speaking…');
+  if(!('speechSynthesis' in window)){ setTimeout(idle,1400); return; }
+  const u=new SpeechSynthesisUtterance(text); if(voice)u.voice=voice; u.rate=1.02;
+  const beat=setInterval(()=>orb.beat(),140);
+  u.onend=()=>{ clearInterval(beat); idle(); }; u.onerror=u.onend;
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+function idle(){ busy=false; listening=false; orb.level=0; setStatus('Tap the orb to speak'); }
+
+stage.addEventListener('click',()=>{ if(busy)return; listening?stopListening():startListening(); });
+document.addEventListener('keydown',e=>{
+  if(e.code==='Space'){ e.preventDefault(); if(busy)return; listening?stopListening():startListening(); }
+  if(e.code==='Escape'){ stopListening(); try{speechSynthesis.cancel()}catch(_){}; idle(); }
+});
+orb.setState('idle');
+if(!SR) setStatus('Open in Chrome for voice — this browser lacks speech recognition','err');
+</script>
+</body>
+</html>
