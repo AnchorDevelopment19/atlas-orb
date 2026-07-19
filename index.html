@@ -236,6 +236,16 @@ const youEl=document.getElementById('you'), atlasEl=document.getElementById('atl
 const sessionId='orb-'+Math.random().toString(36).slice(2,10);
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
 let recog=null, listening=false, busy=false, analyser=null, micStream=null;
+let ac=null, audioUnlocked=false, lastReply='', pendingReplay=false;
+
+// Must be called from inside a user gesture (tap/keypress). Unlocks audio on
+// iOS/Android so a later speak() (after the async webhook) is actually audible.
+function unlockAudio(){
+  try{ ac = ac || new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); }catch(_){}
+  if(audioUnlocked || !('speechSynthesis' in window)) return;
+  audioUnlocked=true;
+  try{ const u=new SpeechSynthesisUtterance(' '); u.volume=0; speechSynthesis.speak(u); }catch(_){}
+}
 
 function setStatus(txt,cls){ statusEl.innerHTML='<span class="dot"></span>'+txt; statusEl.className='status'+(cls?(' '+cls):''); orb.setState(orbState()); }
 function orbState(){ return busy? (statusEl.textContent.startsWith('Speaking')?'speak':'think') : listening?'listen':'idle'; }
@@ -243,7 +253,7 @@ function orbState(){ return busy? (statusEl.textContent.startsWith('Speaking')?'
 async function startMeter(){
   try{
     micStream=await navigator.mediaDevices.getUserMedia({audio:true});
-    const ac=new (window.AudioContext||window.webkitAudioContext)();
+    ac = ac || new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume();
     const src=ac.createMediaStreamSource(micStream); analyser=ac.createAnalyser(); analyser.fftSize=512; src.connect(analyser);
     const buf=new Uint8Array(analyser.frequencyBinCount);
     (function tick(){ analyser.getByteTimeDomainData(buf); let s=0; for(let i=0;i<buf.length;i++){const v=(buf[i]-128)/128;s+=v*v;} orb.level=Math.min(1,Math.sqrt(s/buf.length)*3.2); requestAnimationFrame(tick); })();
@@ -294,20 +304,36 @@ function pickVoice(){ const vs=speechSynthesis.getVoices(); const pref=['Samanth
 if('speechSynthesis' in window){ pickVoice(); speechSynthesis.onvoiceschanged=pickVoice; }
 
 function speak(text,status){
+  lastReply=text; pendingReplay=false;
   atlasEl.textContent=text; requestAnimationFrame(()=>atlasEl.classList.add('show'));
   busy=true; setStatus('Speaking…');
-  if(!('speechSynthesis' in window)){ setTimeout(idle,1400); return; }
-  const u=new SpeechSynthesisUtterance(text); if(voice)u.voice=voice; u.rate=1.02;
-  const beat=setInterval(()=>orb.beat(),140);
-  u.onend=()=>{ clearInterval(beat); idle(); }; u.onerror=u.onend;
-  speechSynthesis.cancel(); speechSynthesis.speak(u);
+  if(!('speechSynthesis' in window)){ setTimeout(idle,1600); return; }
+  try{ speechSynthesis.cancel(); }catch(_){}
+  // chunk by sentence — iOS silently truncates long utterances
+  const chunks=(text.match(/[^.!?]+[.!?]*/g)||[text]).map(s=>s.trim()).filter(Boolean);
+  let i=0, started=false; const beat=setInterval(()=>orb.beat(),140);
+  const done=()=>{ clearInterval(beat); idle(); };
+  (function next(){
+    if(i>=chunks.length){ done(); return; }
+    const u=new SpeechSynthesisUtterance(chunks[i++]);
+    if(voice) u.voice=voice; u.lang='en-US'; u.rate=1.0;
+    u.onstart=()=>{ started=true; }; u.onend=next; u.onerror=next;
+    try{ speechSynthesis.speak(u); }catch(_){ done(); return; }
+    setTimeout(()=>{ try{ if(speechSynthesis.paused) speechSynthesis.resume(); }catch(_){} }, 300);
+  })();
+  // if the phone blocked audio (no onstart), offer a one-tap replay
+  setTimeout(()=>{
+    if(!started && busy){ clearInterval(beat); busy=false; pendingReplay=true;
+      setStatus('🔊 Tap the orb to hear the reply'); orb.setState('speak'); }
+  }, 1600);
 }
+function replay(){ pendingReplay=false; unlockAudio(); speak(lastReply); }
 function idle(){ busy=false; listening=false; orb.level=0; setStatus('Tap the orb to speak'); }
 
-stage.addEventListener('click',()=>{ if(busy)return; listening?stopListening():startListening(); });
+stage.addEventListener('click',()=>{ unlockAudio(); if(pendingReplay){ replay(); return; } if(busy)return; listening?stopListening():startListening(); });
 document.addEventListener('keydown',e=>{
-  if(e.code==='Space'){ e.preventDefault(); if(busy)return; listening?stopListening():startListening(); }
-  if(e.code==='Escape'){ stopListening(); try{speechSynthesis.cancel()}catch(_){}; idle(); }
+  if(e.code==='Space'){ e.preventDefault(); unlockAudio(); if(pendingReplay){ replay(); return; } if(busy)return; listening?stopListening():startListening(); }
+  if(e.code==='Escape'){ stopListening(); try{speechSynthesis.cancel()}catch(_){}; pendingReplay=false; idle(); }
 });
 orb.setState('idle');
 if(!SR) setStatus('Open in Chrome for voice — this browser lacks speech recognition','err');
