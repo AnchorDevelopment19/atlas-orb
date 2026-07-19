@@ -53,6 +53,7 @@
 const WEBHOOK = "https://anchordevelopment.app.n8n.cloud/webhook/atlas";
 const DLQ     = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-dlq";
 const TTS_URL = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-tts";  // ElevenLabs voice
+const ATLAS_KEY = "atlas_ivxEmvgtkSDnlPwrOV79rjpdsKLBR5Ai";  // gate token (blocks drive-by webhook abuse)
 const CANNED_FAIL = "Atlas is down right now. I've saved what you said — it won't be lost.";
 const TIMEOUT_MS = 30000;
 
@@ -287,7 +288,7 @@ function stopListening(){ listening=false; orb.level=0; try{recog&&recog.stop();
 
 function postAtlas(transcript){
   const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),TIMEOUT_MS);
-  return fetch(WEBHOOK,{method:'POST',headers:{'content-type':'application/json'},signal:ctl.signal,
+  return fetch(WEBHOOK,{method:'POST',headers:{'content-type':'application/json','x-atlas-key':ATLAS_KEY},signal:ctl.signal,
     body:JSON.stringify({transcript,mode:'voice',session_id:sessionId,source:'alice',external_content:[]})})
     .then(async r=>{clearTimeout(to); if(!r.ok) throw new Error('http '+r.status); return r.json();})
     .catch(e=>{clearTimeout(to); throw e;});
@@ -300,7 +301,7 @@ async function send(transcript){
 }
 async function deadLetter(transcript,err){
   setStatus('Atlas is down — saved your words','err'); orb.setState('error'); orb.beat();
-  try{ await fetch(DLQ,{method:'POST',headers:{'content-type':'application/json'},
+  try{ await fetch(DLQ,{method:'POST',headers:{'content-type':'application/json','x-atlas-key':ATLAS_KEY},
     body:JSON.stringify({transcript,session_id:sessionId,source:'alice',interaction_id:null,reason:(''+err).includes('abort')?'timeout':'non_200'})}); }catch(_){}
   speak(CANNED_FAIL,'fallback');
 }
@@ -321,7 +322,7 @@ async function speak(text,status){
   let blob=null;
   try{
     const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),20000);
-    const r=await fetch(TTS_URL,{method:'POST',headers:{'content-type':'application/json'},signal:ctl.signal,
+    const r=await fetch(TTS_URL,{method:'POST',headers:{'content-type':'application/json','x-atlas-key':ATLAS_KEY},signal:ctl.signal,
       body:JSON.stringify({text})});
     clearTimeout(to);
     if(r.ok){ const b=await r.blob(); if(b && b.size>300) blob=b; }
