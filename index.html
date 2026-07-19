@@ -12,14 +12,15 @@
     background:radial-gradient(1200px 800px at 50% 16%, #0c1020 0%, var(--bg) 60%), var(--bg);
     color:#e5e7eb; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;
     display:flex; flex-direction:column; align-items:center; justify-content:center;
-    min-height:100dvh; overflow:hidden; -webkit-user-select:none; user-select:none; gap:20px; padding:20px;
+    min-height:100dvh; overflow:hidden; -webkit-user-select:none; user-select:none;
+    -webkit-touch-callout:none; gap:22px; padding:20px;
   }
   .brand{position:fixed; top:22px; left:0; right:0; text-align:center; font-size:12px;
     letter-spacing:.35em; text-transform:uppercase; color:#5b6172}
   .brand b{color:#9aa2b1; font-weight:600}
-  .stage{position:relative; width:min(460px,86vw); height:min(460px,86vw); cursor:pointer;
-    touch-action:manipulation; display:grid; place-items:center}
-  canvas{width:100%; height:100%; display:block}
+  .stage{position:relative; width:min(440px,84vw); height:min(440px,84vw);
+    display:grid; place-items:center; cursor:pointer; touch-action:none; -webkit-user-select:none; user-select:none}
+  canvas{width:100%; height:100%; display:block; pointer-events:none}
   .status{font-size:15px; letter-spacing:.06em; color:#aab2c3; min-height:22px; text-align:center}
   .status .dot{display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:8px;
     vertical-align:middle; transition:background .3s, box-shadow .3s}
@@ -29,207 +30,152 @@
     opacity:0; transition:opacity .35s ease}
   .caption .atlas.show{opacity:1}
   .hint{position:fixed; bottom:24px; left:0; right:0; text-align:center; color:#4b5162; font-size:12.5px}
-  kbd{background:#161a26; border:1px solid #262c3a; border-radius:6px; padding:1px 7px; font:inherit; font-size:12px; color:#9aa2b1}
   .err{color:#fb7185}
 </style>
 </head>
 <body>
   <div class="brand"><b>ALICE</b> &nbsp;·&nbsp; ATLAS BRAIN</div>
-  <div class="stage" id="stage" aria-label="Tap to speak to Atlas">
+  <div class="stage" id="stage" aria-label="Hold to speak to Atlas">
     <canvas id="orb"></canvas>
   </div>
-  <div class="status" id="status"><span class="dot"></span>Tap the orb to speak</div>
+  <div class="status" id="status"><span class="dot"></span>Hold the orb and speak</div>
   <div class="caption">
     <div class="you" id="you"></div>
     <div class="atlas" id="atlas"></div>
   </div>
-  <div class="hint">Click the orb or press <kbd>Space</kbd> to talk · <kbd>Esc</kbd> to stop</div>
+  <div class="hint">Hold the orb to talk · release to send</div>
 
 <script>
 /* ===========================================================
-   Alice — animated voice orb for Atlas Brain (transport only).
-   Contract + fallback per alice/FALLBACK-SPEC.md.
+   Alice — press-and-hold voice orb for Atlas Brain.
+   Hold  = listen.   Release = send + one spoken reply.
+   No toggling, no auto-repeat. Voice = ElevenLabs via /atlas-tts.
    =========================================================== */
-const WEBHOOK = "https://anchordevelopment.app.n8n.cloud/webhook/atlas";
-const DLQ     = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-dlq";
-const TTS_URL = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-tts";  // ElevenLabs voice
-const ATLAS_KEY = "atlas_ivxEmvgtkSDnlPwrOV79rjpdsKLBR5Ai";  // gate token (blocks drive-by webhook abuse)
+const WEBHOOK   = "https://anchordevelopment.app.n8n.cloud/webhook/atlas";
+const DLQ       = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-dlq";
+const TTS_URL   = "https://anchordevelopment.app.n8n.cloud/webhook/atlas-tts";
+const ATLAS_KEY = "atlas_ivxEmvgtkSDnlPwrOV79rjpdsKLBR5Ai";
 const CANNED_FAIL = "Atlas is down right now. I've saved what you said — it won't be lost.";
 const TIMEOUT_MS = 30000;
 
-/* ---------------- ORB RENDERER ---------------- */
-// Amethyst-forward purple marble. cur[0]=core hue, cur[1]=deep edge.
-const PALETTE = {
-  idle:  [[153,102,204],[64,26,110]],    // AMETHYST → deep violet
-  listen:[[186,130,234],[108,44,178]],   // brighter orchid amethyst
-  think: [[198,110,224],[96,20,150]],    // magenta-leaning violet
-  speak: [[150,124,240],[72,48,168]],    // periwinkle violet
-  error: [[251,113,133],[190,40,70]],    // red (kept for clear alarm)
+/* ---------------- MARBLE SPHERE RENDERER ---------------- */
+const PALETTE = {   // cur[0]=core hue, cur[1]=deep edge — amethyst family
+  idle:  [[153,102,204],[58,24,104]],
+  listen:[[184,132,236],[104,44,176]],
+  think: [[196,112,222],[92,22,150]],
+  speak: [[150,124,240],[70,46,162]],
+  error: [[248,113,133],[150,32,58]],
 };
-// marble veins (fixed purple family) drifting inside the blob
-const VEIN = {
-  dark:  [34,12,66],     // deep shadow vein  (multiply)
-  mid:   [153,102,204],  // amethyst body vein (source-over) — the 63%
-  light: [224,194,255],  // lavender highlight (screen)
-  accent:[178,64,255],   // electric violet    (screen)
-};
-const DOTCOL = { idle:'#9966cc', listen:'#ba82ea', think:'#c66ee0', speak:'#9682f0', error:'#fb7185' };
+const VEIN = { dark:[30,10,58], mid:[150,100,206], light:[228,198,255], accent:[178,74,255] };
+const DOTCOL = { idle:'#9966cc', listen:'#b884ec', think:'#c66ee0', speak:'#9682f0', error:'#fb7185' };
 
 const orb = (()=>{
-  const cv = document.getElementById('orb');
-  const ctx = cv.getContext('2d');
-  let W=0,H=0,DPR=1, cx=0, cy=0, R=0;
+  const cv=document.getElementById('orb'); const ctx=cv.getContext('2d');
+  let W=0,H=0,DPR=1,cx=0,cy=0,R=0;
   let state='idle', target=PALETTE.idle.map(c=>c.slice()), cur=PALETTE.idle.map(c=>c.slice());
-  let level=0, levelSmooth=0, pulse=0, energy=0;      // energy = per-state motion drive
-  let t=0, spin=0, tumble=0, flipBurst=0, nextFlip=4;
-  const N=72;                                          // blob resolution
-  // orbiting sparks
-  const sparks=Array.from({length:26},(_,i)=>({a:Math.random()*7,r:0.7+Math.random()*0.9,s:0.2+Math.random()*0.9,z:Math.random()}));
-
+  let level=0, levelSmooth=0, pulse=0, energy=0.3, t=0;
   function resize(){
     DPR=Math.min(2,window.devicePixelRatio||1);
-    const r=cv.getBoundingClientRect();
-    W=Math.max(1,r.width|0); H=Math.max(1,r.height|0);
+    const r=cv.getBoundingClientRect(); W=Math.max(1,r.width|0); H=Math.max(1,r.height|0);
     cv.width=W*DPR; cv.height=H*DPR; ctx.setTransform(DPR,0,0,DPR,0,0);
-    cx=W/2; cy=H/2; R=Math.min(W,H)*0.30;
+    cx=W/2; cy=H/2; R=Math.min(W,H)*0.32;
   }
   window.addEventListener('resize',resize);
-
-  function lerp(a,b,f){return a+(b-a)*f;}
-  function rgba(c,a){return `rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;}
-  function mix(a,b,f){return [lerp(a[0],b[0],f),lerp(a[1],b[1],f),lerp(a[2],b[2],f)];}
-
-  function setState(s){ state=s; target=PALETTE[s].map(c=>c.slice()); const d=document.querySelector('.status .dot'); if(d){d.style.background=DOTCOL[s]; d.style.boxShadow='0 0 10px '+DOTCOL[s];} }
-
-  // organic morph radius at angle th
-  function morph(th, amp){
-    return 1
-      + Math.sin(th*3 + t*1.15)*0.11*amp
-      + Math.sin(th*5 - t*1.70)*0.07*amp
-      + Math.sin(th*2 + t*0.70)*0.09*amp
-      + Math.sin(th*7 + t*2.30)*0.04*amp;
-  }
+  const lerp=(a,b,f)=>a+(b-a)*f;
+  const rgba=(c,a)=>`rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;
+  const mix=(a,b,f)=>[lerp(a[0],b[0],f),lerp(a[1],b[1],f),lerp(a[2],b[2],f)];
+  function setState(s){ state=s; target=(PALETTE[s]||PALETTE.idle).map(c=>c.slice());
+    const d=document.querySelector('.status .dot'); if(d){ d.style.background=DOTCOL[s]; d.style.boxShadow='0 0 10px '+DOTCOL[s]; } }
 
   function frame(dt){
     t+=dt;
-    // ease colors + level + energy toward targets
     cur=[mix(cur[0],target[0],0.06),mix(cur[1],target[1],0.06)];
     levelSmooth += (level-levelSmooth)*0.2;
-    const targetEnergy = state==='listen'?0.9 : state==='think'?1.0 : state==='speak'?0.8 : state==='error'?1.0 : 0.35;
-    energy += (targetEnergy-energy)*0.05;
-    const amp = 0.55 + energy*0.9 + levelSmooth*1.3 + pulse*0.5;
-
-    // rotation + tumble
-    const spinSpeed = state==='think'?1.9 : state==='error'?2.4 : 0.35+energy*0.5;
-    spin += dt*spinSpeed;
-    let tumbleSpeed = 0.6 + energy*0.7;
-    // occasional dramatic flip burst
-    nextFlip -= dt;
-    if(nextFlip<=0){ flipBurst=1; nextFlip = 3.5 + Math.random()*4; }
-    flipBurst = Math.max(0, flipBurst - dt*0.6);
-    tumbleSpeed += flipBurst*6;
-    tumble += dt*tumbleSpeed;
-    const _c=Math.cos(tumble); const flipY = Math.sign(_c||1)*Math.max(0.2, Math.abs(_c)); // tumble, never fully collapse
-    const skew = Math.sin(tumble*0.7)*0.12*(0.5+energy);
+    const tgtE = state==='listen'?0.8:state==='think'?0.9:state==='speak'?0.7:state==='error'?0.9:0.3;
+    energy += (tgtE-energy)*0.05;
+    const breathe = 1 + Math.sin(t*1.0)*0.010 + levelSmooth*0.05 + pulse*0.03;
+    const RR = R*breathe;
+    const rot = t*0.12;
+    const lx=cx-RR*0.34, ly=cy-RR*0.36;      // light source (top-left)
+    const box=[cx-RR*1.35, cy-RR*1.35, RR*2.7, RR*2.7];
 
     ctx.clearRect(0,0,W,H);
+
+    // ---- outer glow ----
     ctx.globalCompositeOperation='lighter';
+    const gl=ctx.createRadialGradient(cx,cy,RR*0.55,cx,cy,RR*2.1);
+    gl.addColorStop(0, rgba(cur[0], 0.26+pulse*0.12));
+    gl.addColorStop(0.5, rgba(cur[1], 0.09));
+    gl.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=gl; ctx.beginPath(); ctx.arc(cx,cy,RR*2.1,0,7); ctx.fill();
 
-    // ---- outer bloom ----
-    const bloom = R*(2.4+amp*0.5);
-    const g0=ctx.createRadialGradient(cx,cy,R*0.2,cx,cy,bloom);
-    g0.addColorStop(0, rgba(cur[0], 0.22+pulse*0.15));
-    g0.addColorStop(0.4, rgba(cur[1], 0.10));
-    g0.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle=g0; ctx.beginPath(); ctx.arc(cx,cy,bloom,0,7); ctx.fill();
-
-    // ---- orbiting sparks (behind) ----
-    for(const p of sparks){ if(p.z>0.5) drawSpark(p, amp, 0.5); }
-
-    // ---- the blob ----
-    ctx.save();
-    ctx.translate(cx,cy);
-    ctx.rotate(spin*0.25);
-    ctx.transform(1, skew, 0, flipY, 0, 0);         // z-spin + tumble(flip) + skew
-
-    // build morphing path
-    ctx.beginPath();
-    for(let i=0;i<=N;i++){
-      const th=i/N*Math.PI*2;
-      const rr=R*morph(th,amp)* (0.9+0.1*Math.abs(flipY));
-      const x=Math.cos(th)*rr, y=Math.sin(th)*rr;
-      i?ctx.lineTo(x,y):ctx.moveTo(x,y);
-    }
-    ctx.closePath();
-
-    // outer colored glow (drawn before clipping so it reads outside the blob)
-    ctx.save();
+    // ---- sphere ----
     ctx.globalCompositeOperation='source-over';
-    ctx.shadowColor=rgba(cur[0],0.75); ctx.shadowBlur=34+amp*22;
-    ctx.fillStyle=rgba(cur[1],1); ctx.fill();
-    ctx.restore();
-
-    // marbled interior — clip to blob, layer drifting purple hues
-    const box=[-R*1.7,-R*1.7,R*3.4,R*3.4];
-    const hx=Math.cos(-spin*0.6)*R*0.40, hy=Math.sin(-spin*0.6)*R*0.40;
     ctx.save();
-    ctx.clip();
-    ctx.globalCompositeOperation='source-over';
-    const g=ctx.createRadialGradient(hx,hy,R*0.05, 0,0,R*1.35);
-    g.addColorStop(0, rgba(mix(cur[0],[255,255,255],0.32),1));
-    g.addColorStop(0.5, rgba(cur[0],1));
+    ctx.beginPath(); ctx.arc(cx,cy,RR,0,7); ctx.closePath(); ctx.clip();
+
+    // base 3D shading
+    const g=ctx.createRadialGradient(lx,ly,RR*0.06, cx,cy,RR*1.18);
+    g.addColorStop(0, rgba(mix(cur[0],[255,255,255],0.5),1));
+    g.addColorStop(0.45, rgba(cur[0],1));
     g.addColorStop(1, rgba(cur[1],1));
     ctx.fillStyle=g; ctx.fillRect(box[0],box[1],box[2],box[3]);
 
-    // veins: [blend, color, driftX, driftY, radius, alpha]
-    const V=[
-      ['multiply', VEIN.dark,  Math.cos(t*0.45)*0.55,    Math.sin(t*0.55)*0.50,   1.00, 0.60],
-      ['source-over', VEIN.mid,Math.cos(t*0.35+2)*0.50,  Math.sin(t*0.50+1)*0.55, 0.95, 0.38],
-      ['screen',   VEIN.light, Math.cos(t*0.70+4)*0.45,  Math.sin(t*0.80+2)*0.50, 0.70, 0.45],
-      ['screen',   VEIN.accent,Math.cos(t*0.90+1)*0.55,  Math.sin(t*0.60+3)*0.50, 0.60, 0.30],
+    // marble veins (swirling inside the sphere)
+    const veins=[
+      ['multiply', VEIN.dark,  0.0, 0.55, 0.95, 0.55, 1.0],
+      ['source-over', VEIN.mid, 2.1, 0.45, 0.85, 0.30, 0.9],
+      ['screen',   VEIN.light, 4.0, 0.42, 0.60, 0.42, 1.3],
+      ['screen',   VEIN.accent,1.2, 0.55, 0.52, 0.28, 1.1],
+      ['multiply', VEIN.dark,  3.4, 0.36, 0.72, 0.32, 0.8],
     ];
-    for(const [op,c,bx,by,rr,a] of V){
+    for(const [op,c,baseA,dist,rad,al,spd] of veins){
       ctx.globalCompositeOperation=op;
-      const vx=bx*R, vy=by*R, vg=ctx.createRadialGradient(vx,vy,0, vx,vy,R*rr);
-      vg.addColorStop(0, rgba(c,a)); vg.addColorStop(1, rgba(c,0));
+      const a=baseA + rot*spd;
+      const vx=cx+Math.cos(a)*RR*dist, vy=cy+Math.sin(a)*RR*dist;
+      const vg=ctx.createRadialGradient(vx,vy,0, vx,vy,RR*rad);
+      vg.addColorStop(0, rgba(c,al)); vg.addColorStop(1, rgba(c,0));
       ctx.fillStyle=vg; ctx.fillRect(box[0],box[1],box[2],box[3]);
     }
 
-    // glossy specular sheen
+    // inner rim shadow → sphere volume
+    ctx.globalCompositeOperation='source-over';
+    const rim=ctx.createRadialGradient(cx,cy,RR*0.70, cx,cy,RR);
+    rim.addColorStop(0,'rgba(0,0,0,0)');
+    rim.addColorStop(0.86, rgba(cur[1],0.34));
+    rim.addColorStop(1, rgba([18,6,36],0.78));
+    ctx.fillStyle=rim; ctx.fillRect(box[0],box[1],box[2],box[3]);
+
+    // caustic — light passing through the marble (bottom-right)
     ctx.globalCompositeOperation='screen';
-    const g2=ctx.createRadialGradient(hx,hy,0, hx,hy,R*0.70);
-    g2.addColorStop(0,'rgba(255,255,255,0.30)');
-    g2.addColorStop(0.5,'rgba(255,255,255,0.03)');
-    g2.addColorStop(1,'rgba(255,255,255,0)');
-    ctx.fillStyle=g2; ctx.fillRect(box[0],box[1],box[2],box[3]);
-    ctx.restore();   // close clip layer
-    ctx.restore();   // close blob transform (translate/rotate/tumble)
+    const cst=ctx.createRadialGradient(cx+RR*0.3,cy+RR*0.33,0, cx+RR*0.3,cy+RR*0.33,RR*0.5);
+    cst.addColorStop(0, rgba(mix(cur[0],[255,255,255],0.35),0.22));
+    cst.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=cst; ctx.fillRect(box[0],box[1],box[2],box[3]);
 
-    // ---- front sparks ----
+    // glossy specular highlight (top-left) + sharp hotspot
+    const sp=ctx.createRadialGradient(lx,ly,0, lx,ly,RR*0.55);
+    sp.addColorStop(0,'rgba(255,255,255,0.5)');
+    sp.addColorStop(0.4,'rgba(255,255,255,0.07)');
+    sp.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle=sp; ctx.fillRect(box[0],box[1],box[2],box[3]);
+    const hs=ctx.createRadialGradient(lx-RR*0.04,ly-RR*0.04,0, lx-RR*0.04,ly-RR*0.04,RR*0.13);
+    hs.addColorStop(0,'rgba(255,255,255,0.92)'); hs.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle=hs; ctx.fillRect(box[0],box[1],box[2],box[3]);
+
+    ctx.restore();
+
+    // glass rim light
     ctx.globalCompositeOperation='lighter';
-    for(const p of sparks){ if(p.z<=0.5) drawSpark(p, amp, 1.0); }
-
+    ctx.strokeStyle=rgba(mix(cur[0],[255,255,255],0.4),0.10); ctx.lineWidth=Math.max(1,RR*0.02);
+    ctx.beginPath(); ctx.arc(cx,cy,RR*0.99,0,7); ctx.stroke();
     ctx.globalCompositeOperation='source-over';
   }
 
-  function drawSpark(p, amp, fade){
-    p.a += 0.004 + p.s*0.006*(0.4+amp);
-    const rad=R*(1.15+p.r*0.9+amp*0.15);
-    const x=cx+Math.cos(p.a)*rad, y=cy+Math.sin(p.a)*rad*0.9;
-    const s=(0.8+p.s*1.8)*(0.6+amp*0.5);
-    ctx.fillStyle=rgba(mix(cur[0],cur[1],p.z), 0.5*fade);
-    ctx.beginPath(); ctx.arc(x,y,s,0,7); ctx.fill();
-  }
-
   let last=performance.now();
-  function loop(now){ const dt=Math.min(0.05,(now-last)/1000); last=now; pulse*=0.9; try{ frame(dt); }catch(e){} requestAnimationFrame(loop); }
+  function loop(now){ const dt=Math.min(0.05,(now-last)/1000); last=now; pulse*=0.9; try{frame(dt);}catch(e){} requestAnimationFrame(loop); }
   resize(); requestAnimationFrame(loop);
-  return {
-    setState,
-    set level(v){ level=v; },
-    beat(){ pulse=1; },
-    step(n){ for(let i=0;i<(n||1);i++) frame(0.016); },   // manual render pump (no-op in normal use)
-  };
+  return { setState, set level(v){ level=v; }, beat(){ pulse=1; }, step(n){ for(let i=0;i<(n||1);i++) frame(0.016); } };
 })();
 
 /* ---------------- APP LOGIC ---------------- */
@@ -237,55 +183,84 @@ const stage=document.getElementById('stage'), statusEl=document.getElementById('
 const youEl=document.getElementById('you'), atlasEl=document.getElementById('atlas');
 const sessionId='orb-'+Math.random().toString(36).slice(2,10);
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-let recog=null, listening=false, busy=false, analyser=null, micStream=null;
-let ac=null, audioUnlocked=false, lastReply='', pendingReplay=false;
-let player=null, lastAudioUrl=null;
+let recog=null, pressed=false, busy=false, gen=0;
+let heardFinal='', heardInterim='', analyser=null, micStream=null;
+let ac=null, player=null, curAudioUrl=null;
 const SILENT_WAV="data:audio/wav;base64,UklGRjIAAABXQVZFZm10IBIAAAABAAEAQB8AAEAfAAABAAgAAABmYWN0BAAAAAAAAABkYXRhAAAAAA==";
 
+function setStatus(txt,cls){ statusEl.innerHTML='<span class="dot"></span>'+txt; statusEl.className='status'+(cls?(' '+cls):''); }
 function initPlayer(){ if(player) return player; player=new Audio(); player.setAttribute('playsinline',''); player.preload='auto'; return player; }
 
-// Must run inside a user gesture (tap/keypress). Unlocks both the <audio>
-// element (for ElevenLabs MP3) and speechSynthesis (fallback) so a later
-// play() after the async webhook is actually audible on iOS/Android.
+// unlock audio inside the press gesture (so the later reply is audible on iOS)
 function unlockAudio(){
-  try{ ac = ac || new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); }catch(_){}
+  try{ ac=ac||new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); }catch(_){}
   initPlayer();
-  try{ player.muted=true; player.src=SILENT_WAV;
-       const p=player.play(); if(p&&p.then) p.then(()=>{ player.pause(); player.currentTime=0; player.muted=false; }).catch(()=>{ player.muted=false; }); }catch(_){ player.muted=false; }
-  if(!audioUnlocked && 'speechSynthesis' in window){ audioUnlocked=true; try{ const u=new SpeechSynthesisUtterance(' '); u.volume=0; speechSynthesis.speak(u); }catch(_){} }
+  try{ player.muted=true; player.src=SILENT_WAV; const p=player.play();
+       if(p&&p.then) p.then(()=>{ player.pause(); player.currentTime=0; player.muted=false; }).catch(()=>{ player.muted=false; }); }catch(_){ player.muted=false; }
 }
 
-function setStatus(txt,cls){ statusEl.innerHTML='<span class="dot"></span>'+txt; statusEl.className='status'+(cls?(' '+cls):''); orb.setState(orbState()); }
-function orbState(){ return busy? (statusEl.textContent.startsWith('Speaking')?'speak':'think') : listening?'listen':'idle'; }
+// hard stop everything currently happening
+function halt(){
+  gen++;                                   // invalidate any in-flight reply
+  try{ if(player){ player.pause(); player.currentTime=0; } }catch(_){}
+  try{ if('speechSynthesis' in window) speechSynthesis.cancel(); }catch(_){}
+  busy=false;
+}
 
 async function startMeter(){
+  if(analyser) return;
   try{
     micStream=await navigator.mediaDevices.getUserMedia({audio:true});
-    ac = ac || new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume();
+    ac=ac||new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume();
     const src=ac.createMediaStreamSource(micStream); analyser=ac.createAnalyser(); analyser.fftSize=512; src.connect(analyser);
     const buf=new Uint8Array(analyser.frequencyBinCount);
-    (function tick(){ analyser.getByteTimeDomainData(buf); let s=0; for(let i=0;i<buf.length;i++){const v=(buf[i]-128)/128;s+=v*v;} orb.level=Math.min(1,Math.sqrt(s/buf.length)*3.2); requestAnimationFrame(tick); })();
+    (function tick(){ if(!analyser) return; analyser.getByteTimeDomainData(buf); let s=0;
+      for(let i=0;i<buf.length;i++){const v=(buf[i]-128)/128;s+=v*v;}
+      orb.level = pressed ? Math.min(1,Math.sqrt(s/buf.length)*3.2) : 0; requestAnimationFrame(tick); })();
   }catch(e){}
 }
 
 function ensureRecog(){
-  if(recog||!SR) return recog;
-  recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=false; recog.maxAlternatives=1;
-  recog.onresult=e=>{ let interim='',fin=''; for(const r of e.results){ r.isFinal?fin+=r[0].transcript:interim+=r[0].transcript;} youEl.textContent=fin||interim; if(fin.trim()){ stopListening(); send(fin.trim()); } };
-  recog.onerror=e=>{ if(e.error==='no-speech') setStatus('Didn’t catch that — tap to try again'); listening=false; if(!busy){orb.level=0; setStatus('Tap the orb to speak');} };
-  recog.onend=()=>{ if(listening){ listening=false; if(!busy){ orb.level=0; setStatus('Tap the orb to speak'); } } };
+  if(!SR) return null;
+  recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=true; recog.maxAlternatives=1;
+  recog.onresult=e=>{
+    heardInterim='';
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const r=e.results[i];
+      if(r.isFinal) heardFinal+=r[0].transcript+' '; else heardInterim+=r[0].transcript;
+    }
+    youEl.textContent=(heardFinal+heardInterim).trim();
+  };
+  recog.onerror=()=>{};
+  recog.onend=()=>{ if(pressed){ try{recog.start();}catch(_){} } else finalizeAndSend(); };
   return recog;
 }
-async function startListening(){
-  if(busy||listening) return;
-  if(!SR){ setStatus('Open in Chrome for voice','err'); return; }
-  try{window.speechSynthesis.cancel();}catch(_){}
-  atlasEl.classList.remove('show'); youEl.textContent=''; atlasEl.textContent='';
-  ensureRecog(); listening=true; setStatus('Listening…'); if(!analyser) startMeter();
-  try{recog.start();}catch(_){}
-}
-function stopListening(){ listening=false; orb.level=0; try{recog&&recog.stop();}catch(_){} }
 
+/* ---- press / release ---- */
+function onPress(){
+  unlockAudio();
+  halt();                                   // abrupt stop of any current reply
+  orb.setState('listen'); orb.level=0;
+  if(!SR){ setStatus('Open in Chrome for voice','err'); return; }
+  pressed=true; heardFinal=''; heardInterim='';
+  youEl.textContent=''; atlasEl.textContent=''; atlasEl.classList.remove('show');
+  ensureRecog(); startMeter();
+  try{ recog.start(); }catch(_){}
+  setStatus('Listening…');
+}
+function onRelease(){
+  if(!pressed) return;
+  pressed=false; orb.level=0;
+  setStatus('…');
+  try{ recog && recog.stop(); }catch(_){ finalizeAndSend(); }
+}
+function finalizeAndSend(){
+  const txt=(heardFinal||heardInterim).trim(); heardFinal=''; heardInterim='';
+  if(!txt){ orb.setState('idle'); setStatus('Hold the orb and speak'); return; }
+  send(txt, gen);
+}
+
+/* ---- ask Atlas + speak ONE reply ---- */
 function postAtlas(transcript){
   const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),TIMEOUT_MS);
   return fetch(WEBHOOK,{method:'POST',headers:{'content-type':'application/json','x-atlas-key':ATLAS_KEY},signal:ctl.signal,
@@ -293,94 +268,70 @@ function postAtlas(transcript){
     .then(async r=>{clearTimeout(to); if(!r.ok) throw new Error('http '+r.status); return r.json();})
     .catch(e=>{clearTimeout(to); throw e;});
 }
-async function send(transcript){
-  busy=true; setStatus('Thinking…'); let data=null;
+async function send(transcript, myGen){
+  busy=true; orb.setState('think'); setStatus('Thinking…');
+  let data=null;
   try{ data=await postAtlas(transcript); }
-  catch(e1){ await new Promise(r=>setTimeout(r,2000)); try{ data=await postAtlas(transcript);}catch(e2){ return deadLetter(transcript,e2);} }
-  speak(data.reply||CANNED_FAIL, data.status);
+  catch(e1){ await new Promise(r=>setTimeout(r,1500));
+    if(myGen!==gen) return; try{ data=await postAtlas(transcript);}catch(e2){ if(myGen===gen) deadLetter(transcript,e2,myGen); return; } }
+  if(myGen!==gen) return;                    // a new press superseded this — do not speak
+  speak(data.reply||CANNED_FAIL, myGen);
 }
-async function deadLetter(transcript,err){
-  setStatus('Atlas is down — saved your words','err'); orb.setState('error'); orb.beat();
+async function deadLetter(transcript,err,myGen){
+  orb.setState('error'); orb.beat(); setStatus('Atlas is down — saved your words','err');
   try{ await fetch(DLQ,{method:'POST',headers:{'content-type':'application/json','x-atlas-key':ATLAS_KEY},
     body:JSON.stringify({transcript,session_id:sessionId,source:'alice',interaction_id:null,reason:(''+err).includes('abort')?'timeout':'non_200'})}); }catch(_){}
-  speak(CANNED_FAIL,'fallback');
+  if(myGen===gen) speak(CANNED_FAIL, myGen);
 }
 
 let voice=null;
-function pickVoice(){ const vs=speechSynthesis.getVoices(); const pref=['Samantha','Google US English','Microsoft Aria','Microsoft Jenny','Karen','Moira','Ava'];
-  voice=pref.map(n=>vs.find(v=>v.name.includes(n))).find(Boolean)||vs.find(v=>/en[-_]US/i.test(v.lang))||vs[0]||null; }
+function pickVoice(){ if(!('speechSynthesis' in window)) return; const vs=speechSynthesis.getVoices();
+  voice=vs.find(v=>/en[-_]US/i.test(v.lang))||vs[0]||null; }
 if('speechSynthesis' in window){ pickVoice(); speechSynthesis.onvoiceschanged=pickVoice; }
 
-// Primary voice: ElevenLabs MP3 via /atlas-tts. Falls back to browser speech.
-async function speak(text,status){
-  lastReply=text; pendingReplay=false;
+async function speak(text, myGen){
   atlasEl.textContent=text; requestAnimationFrame(()=>atlasEl.classList.add('show'));
-  busy=true; setStatus('Speaking…'); orb.setState('speak');
+  busy=true; orb.setState('speak'); setStatus('Speaking…');
   const beat=setInterval(()=>orb.beat(),140);
-  const done=()=>{ clearInterval(beat); idle(); };
-
+  const done=()=>{ clearInterval(beat); if(myGen===gen){ busy=false; orb.setState('idle'); setStatus('Hold the orb and speak'); } };
+  // ElevenLabs voice
   let blob=null;
   try{
     const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),20000);
-    const r=await fetch(TTS_URL,{method:'POST',headers:{'content-type':'application/json','x-atlas-key':ATLAS_KEY},signal:ctl.signal,
-      body:JSON.stringify({text})});
-    clearTimeout(to);
-    if(r.ok){ const b=await r.blob(); if(b && b.size>300) blob=b; }
+    const r=await fetch(TTS_URL,{method:'POST',headers:{'content-type':'application/json','x-atlas-key':ATLAS_KEY},signal:ctl.signal,body:JSON.stringify({text})});
+    clearTimeout(to); if(r.ok){ const b=await r.blob(); if(b&&b.size>300) blob=b; }
   }catch(_){}
-
+  if(myGen!==gen){ clearInterval(beat); return; }   // superseded while fetching audio
   if(blob){
     initPlayer();
-    try{ if(lastAudioUrl) URL.revokeObjectURL(lastAudioUrl); }catch(_){}
-    lastAudioUrl=URL.createObjectURL(blob);
-    player.src=lastAudioUrl; player.muted=false;
-    player.onended=done;
-    player.onerror=()=>{ clearInterval(beat); browserSpeak(text); };
-    try{ await player.play(); return; }             // 🔊 ElevenLabs voice
-    catch(e){                                        // phone blocked autoplay → tap to hear
-      clearInterval(beat); busy=false; pendingReplay=true; orb.setState('speak');
-      setStatus('🔊 Tap the orb to hear the reply'); return;
-    }
+    try{ if(curAudioUrl) URL.revokeObjectURL(curAudioUrl); }catch(_){}
+    curAudioUrl=URL.createObjectURL(blob); player.src=curAudioUrl; player.muted=false;
+    player.onended=done; player.onerror=()=>{ clearInterval(beat); browserSpeak(text,myGen); };
+    try{ await player.play(); return; }catch(e){ clearInterval(beat); browserSpeak(text,myGen); return; }
   }
-  clearInterval(beat);
-  browserSpeak(text);                                // fallback: built-in speech
+  clearInterval(beat); browserSpeak(text,myGen);
 }
-
-// browser speechSynthesis fallback (chunked; iOS truncates long text)
-function browserSpeak(text){
-  busy=true; setStatus('Speaking…'); orb.setState('speak');
-  if(!('speechSynthesis' in window)){ setTimeout(idle,1600); return; }
+function browserSpeak(text, myGen){
+  if(!('speechSynthesis' in window)){ if(myGen===gen){ busy=false; orb.setState('idle'); setStatus('Hold the orb and speak'); } return; }
   try{ speechSynthesis.cancel(); }catch(_){}
   const chunks=(text.match(/[^.!?]+[.!?]*/g)||[text]).map(s=>s.trim()).filter(Boolean);
-  let i=0, started=false; const beat=setInterval(()=>orb.beat(),140);
-  const done=()=>{ clearInterval(beat); idle(); };
-  (function next(){
-    if(i>=chunks.length){ done(); return; }
-    const u=new SpeechSynthesisUtterance(chunks[i++]);
-    if(voice) u.voice=voice; u.lang='en-US'; u.rate=1.0;
-    u.onstart=()=>{ started=true; }; u.onend=next; u.onerror=next;
-    try{ speechSynthesis.speak(u); }catch(_){ done(); return; }
-    setTimeout(()=>{ try{ if(speechSynthesis.paused) speechSynthesis.resume(); }catch(_){} }, 300);
+  let i=0; const beat=setInterval(()=>orb.beat(),140);
+  const done=()=>{ clearInterval(beat); if(myGen===gen){ busy=false; orb.setState('idle'); setStatus('Hold the orb and speak'); } };
+  (function next(){ if(myGen!==gen){ clearInterval(beat); return; } if(i>=chunks.length){ done(); return; }
+    const u=new SpeechSynthesisUtterance(chunks[i++]); if(voice)u.voice=voice; u.lang='en-US'; u.rate=1.0;
+    u.onend=next; u.onerror=next; try{ speechSynthesis.speak(u); }catch(_){ done(); }
+    setTimeout(()=>{ try{ if(speechSynthesis.paused) speechSynthesis.resume(); }catch(_){} },300);
   })();
-  setTimeout(()=>{ if(!started && busy){ clearInterval(beat); busy=false; pendingReplay=true;
-    setStatus('🔊 Tap the orb to hear the reply'); orb.setState('speak'); } }, 1600);
 }
 
-// replay the last reply from a fresh gesture (no re-charge if audio cached)
-function replay(){
-  pendingReplay=false;
-  if(lastAudioUrl && player){ busy=true; setStatus('Speaking…'); orb.setState('speak');
-    player.muted=false; player.currentTime=0;
-    player.onended=idle; player.onerror=()=>browserSpeak(lastReply);
-    player.play().catch(()=>browserSpeak(lastReply)); return; }
-  browserSpeak(lastReply);
-}
-function idle(){ busy=false; listening=false; orb.level=0; setStatus('Tap the orb to speak'); }
+/* ---- input: hold to talk (pointer + keyboard) ---- */
+stage.addEventListener('pointerdown', e=>{ e.preventDefault(); try{stage.setPointerCapture(e.pointerId);}catch(_){} onPress(); });
+stage.addEventListener('pointerup',   e=>{ e.preventDefault(); onRelease(); });
+stage.addEventListener('pointercancel', ()=>onRelease());
+stage.addEventListener('pointerleave', ()=>{ if(pressed) onRelease(); });
+document.addEventListener('keydown', e=>{ if(e.code==='Space' && !e.repeat){ e.preventDefault(); onPress(); } });
+document.addEventListener('keyup',   e=>{ if(e.code==='Space'){ e.preventDefault(); onRelease(); } });
 
-stage.addEventListener('click',()=>{ unlockAudio(); if(pendingReplay){ replay(); return; } if(busy)return; listening?stopListening():startListening(); });
-document.addEventListener('keydown',e=>{
-  if(e.code==='Space'){ e.preventDefault(); unlockAudio(); if(pendingReplay){ replay(); return; } if(busy)return; listening?stopListening():startListening(); }
-  if(e.code==='Escape'){ stopListening(); try{speechSynthesis.cancel()}catch(_){}; pendingReplay=false; idle(); }
-});
 orb.setState('idle');
 if(!SR) setStatus('Open in Chrome for voice — this browser lacks speech recognition','err');
 </script>
